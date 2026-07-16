@@ -64,15 +64,15 @@ func printSource(w io.Writer, rpt *Report) error {
 		return fmt.Errorf("no matches found for regexp: %s", o.Symbol)
 	}
 
-	sourcePath := o.SourcePath
-	if sourcePath == "" {
+	sourcePaths := o.sourcePaths()
+	if len(sourcePaths) == 0 {
 		wd, err := os.Getwd()
 		if err != nil {
 			return fmt.Errorf("could not stat current dir: %v", err)
 		}
-		sourcePath = wd
+		sourcePaths = []string{wd}
 	}
-	reader := newSourceReader(sourcePath, o.TrimPath)
+	reader := newSourceReader(sourcePaths, o.trimPaths())
 
 	fmt.Fprintf(w, "Total: %s\n", rpt.formatValue(rpt.total))
 	for _, fn := range functions {
@@ -242,15 +242,15 @@ type WebListCall struct {
 // MakeWebList returns an annotated source listing of rpt.
 // rpt.prof should contain inlined call info.
 func MakeWebList(rpt *Report, obj plugin.ObjTool, maxFiles int) (WebListData, error) {
-	sourcePath := rpt.options.SourcePath
-	if sourcePath == "" {
+	sourcePaths := rpt.options.sourcePaths()
+	if len(sourcePaths) == 0 {
 		wd, err := os.Getwd()
 		if err != nil {
 			return WebListData{}, fmt.Errorf("could not stat current dir: %v", err)
 		}
-		sourcePath = wd
+		sourcePaths = []string{wd}
 	}
-	sp := newSourcePrinter(rpt, obj, sourcePath)
+	sp := newSourcePrinter(rpt, obj, sourcePaths)
 	if len(sp.interest) == 0 {
 		return WebListData{}, fmt.Errorf("no matches found for regexp: %s", rpt.options.Symbol)
 	}
@@ -258,9 +258,9 @@ func MakeWebList(rpt *Report, obj plugin.ObjTool, maxFiles int) (WebListData, er
 	return sp.generate(maxFiles, rpt), nil
 }
 
-func newSourcePrinter(rpt *Report, obj plugin.ObjTool, sourcePath string) *sourcePrinter {
+func newSourcePrinter(rpt *Report, obj plugin.ObjTool, sourcePaths []string) *sourcePrinter {
 	sp := &sourcePrinter{
-		reader:      newSourceReader(sourcePath, rpt.options.TrimPath),
+		reader:      newSourceReader(sourcePaths, rpt.options.trimPaths()),
 		synth:       newSynthCode(rpt.prof.Mapping),
 		objectTool:  obj,
 		objects:     map[string]plugin.ObjFile{},
@@ -942,12 +942,12 @@ func getSourceFromFile(file string, reader *sourceReader, fns graph.Nodes, start
 
 // sourceReader provides access to source code with caching of file contents.
 type sourceReader struct {
-	// searchPath is a filepath.ListSeparator-separated list of directories where
-	// source files should be searched.
-	searchPath string
+	// sourcePaths is a list of directories where source files should be
+	// searched.
+	sourcePaths []string
 
-	// trimPath is a filepath.ListSeparator-separated list of paths to trim.
-	trimPath string
+	// trimPaths is a list of path prefixes to trim.
+	trimPaths []string
 
 	// files maps from path name to a list of lines.
 	// files[*][0] is unused since line numbering starts at 1.
@@ -958,12 +958,12 @@ type sourceReader struct {
 	errors map[string]error
 }
 
-func newSourceReader(searchPath, trimPath string) *sourceReader {
+func newSourceReader(sourcePaths, trimPaths []string) *sourceReader {
 	return &sourceReader{
-		searchPath,
-		trimPath,
-		make(map[string][]string),
-		make(map[string]error),
+		sourcePaths: sourcePaths,
+		trimPaths:   trimPaths,
+		files:       make(map[string][]string),
+		errors:      make(map[string]error),
 	}
 }
 
@@ -977,7 +977,7 @@ func (reader *sourceReader) line(path string, lineno int) (string, bool) {
 	if !ok {
 		// Read and cache file contents.
 		lines = []string{""} // Skip 0th line
-		f, err := openSourceFile(path, reader.searchPath, reader.trimPath)
+		f, err := openSourceFile(path, reader.sourcePaths, reader.trimPaths)
 		if err != nil {
 			reader.errors[path] = err
 		} else {
@@ -1000,13 +1000,12 @@ func (reader *sourceReader) line(path string, lineno int) (string, bool) {
 
 // openSourceFile opens a source file from a name encoded in a profile. File
 // names in a profile after can be relative paths, so search them in each of
-// the paths in searchPath and their parents. In case the profile contains
+// the sourceDirs directories and their parents. In case the profile contains
 // absolute paths, additional paths may be configured to trim from the source
 // paths in the profile. This effectively turns the path into a relative path
-// searching it using searchPath as usual).
-func openSourceFile(path, searchPath, trim string) (*os.File, error) {
-	path = trimPath(path, trim, searchPath)
-	sourceDirs := filepath.SplitList(searchPath)
+// searching it using sourceDirs as usual).
+func openSourceFile(path string, sourceDirs, trimDirs []string) (*os.File, error) {
+	path = trimPath(path, trimDirs, sourceDirs)
 	// If file is still absolute, require file to exist.
 	if filepath.IsAbs(path) {
 		if f, err := tryOpenFile(path); err == nil {
@@ -1058,7 +1057,7 @@ func openSourceFile(path, searchPath, trim string) (*os.File, error) {
 		return f, nil
 	}
 
-	return nil, fmt.Errorf("could not find file %s on path %s", path, searchPath)
+	return nil, fmt.Errorf("could not find file %s on path %s", path, strings.Join(sourceDirs, string(filepath.ListSeparator)))
 }
 
 // openSourceFileBySuffix tries to open a file whose path suffix matches path
@@ -1298,17 +1297,18 @@ func openGorootSourceFile(path, gorootSrc string) (*os.File, error) {
 // found on profiles plus configured prefixes.
 // TODO(aalexand): Consider optimizing out the redundant work done in this
 // function if it proves to matter.
-func trimPath(path, trimPath, searchPath string) string {
+func trimPath(path string, trimDirs, sourceDirs []string) string {
 	// Keep path variable intact as it's used below to form the return value.
-	sPath, searchPath := filepath.ToSlash(path), filepath.ToSlash(searchPath)
-	if trimPath == "" {
-		// If the trim path is not configured, try to guess it heuristically:
-		// search for basename of each search path in the original path and, if
-		// found, strip everything up to and including the basename. So, for
-		// example, given original path "/some/remote/path/my-project/foo/bar.c"
-		// and search path "/my/local/path/my-project" the heuristic will return
+	sPath := filepath.ToSlash(path)
+	if len(trimDirs) == 0 {
+		// If the trim paths are not configured, try to guess them
+		// heuristically: search for basename of each source path in the
+		// original path and, if found, strip everything up to and including
+		// the basename. So, for example, given original path
+		// "/some/remote/path/my-project/foo/bar.c" and source path
+		// "/my/local/path/my-project" the heuristic will return
 		// "/my/local/path/my-project/foo/bar.c".
-		for _, dir := range filepath.SplitList(searchPath) {
+		for _, dir := range sourceDirs {
 			want := "/" + filepath.Base(dir) + "/"
 			if found := strings.Index(sPath, want); found != -1 {
 				return path[found+len(want):]
@@ -1316,7 +1316,11 @@ func trimPath(path, trimPath, searchPath string) string {
 		}
 	}
 	// Trim configured trim prefixes.
-	trimPaths := append(filepath.SplitList(filepath.ToSlash(trimPath)), "/proc/self/cwd/./", "/proc/self/cwd/")
+	trimPaths := make([]string, 0, len(trimDirs)+2)
+	for _, trimDir := range trimDirs {
+		trimPaths = append(trimPaths, filepath.ToSlash(trimDir))
+	}
+	trimPaths = append(trimPaths, "/proc/self/cwd/./", "/proc/self/cwd/")
 	for _, trimPath := range trimPaths {
 		if !strings.HasSuffix(trimPath, "/") {
 			trimPath += "/"

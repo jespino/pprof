@@ -206,7 +206,9 @@ func TestOpenSourceFile(t *testing.T) {
 			tc.searchPath = filepath.FromSlash(strings.ReplaceAll(tc.searchPath, "$dir", tempdir))
 			tc.path = filepath.FromSlash(strings.Replace(tc.path, "$dir", tempdir, 1))
 			tc.wantPath = filepath.FromSlash(strings.Replace(tc.wantPath, "$dir", tempdir, 1))
-			if file, err := openSourceFile(tc.path, tc.searchPath, tc.trimPath); err != nil && tc.wantPath != "" {
+			sourceDirs := filepath.SplitList(tc.searchPath)
+			trimDirs := filepath.SplitList(tc.trimPath)
+			if file, err := openSourceFile(tc.path, sourceDirs, trimDirs); err != nil && tc.wantPath != "" {
 				t.Errorf("openSourceFile(%q, %q, %q) = err %v, want path %q", tc.path, tc.searchPath, tc.trimPath, err, tc.wantPath)
 			} else if err == nil {
 				defer file.Close()
@@ -320,7 +322,7 @@ func TestOpenSourceFileGorootFallback(t *testing.T) {
 		},
 	} {
 		t.Run(tc.desc, func(t *testing.T) {
-			f, err := openSourceFile(filepath.FromSlash(tc.path), "", "")
+			f, err := openSourceFile(filepath.FromSlash(tc.path), nil, nil)
 			if err != nil {
 				t.Fatalf("openSourceFile(%q) = err %v, want path %q", tc.path, err, path)
 			}
@@ -486,7 +488,7 @@ func TestOpenSourceFileGomodcacheFallback(t *testing.T) {
 		},
 	} {
 		t.Run(tc.desc, func(t *testing.T) {
-			f, err := openSourceFile(filepath.FromSlash(tc.path), "", "")
+			f, err := openSourceFile(filepath.FromSlash(tc.path), nil, nil)
 			if err != nil {
 				t.Fatalf("openSourceFile(%q) = err %v, want path %q", tc.path, err, path)
 			}
@@ -615,7 +617,7 @@ func TestOpenSourceFileVendorFallback(t *testing.T) {
 		t.Fatalf("failed to create file %q: %v", path, err)
 	}
 
-	f, err := openSourceFile(filepath.FromSlash("github.com/foo/bar@v1.2.3/qux.go"), tempdir, "")
+	f, err := openSourceFile(filepath.FromSlash("github.com/foo/bar@v1.2.3/qux.go"), []string{tempdir}, nil)
 	if err != nil {
 		t.Fatalf("openSourceFile = err %v, want path %q", err, path)
 	}
@@ -727,7 +729,7 @@ func TestOpenSourceFileSuffixFallback(t *testing.T) {
 		},
 	} {
 		t.Run(tc.desc, func(t *testing.T) {
-			f, err := openSourceFile(filepath.FromSlash(tc.path), tempdir, "")
+			f, err := openSourceFile(filepath.FromSlash(tc.path), []string{tempdir}, nil)
 			if err != nil {
 				t.Fatalf("openSourceFile(%q) = err %v, want path %q", tc.path, err, path)
 			}

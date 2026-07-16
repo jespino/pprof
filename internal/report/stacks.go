@@ -127,7 +127,7 @@ func (s *StackSet) makeInitialStacks(rpt *Report) {
 			return i
 		}
 
-		fileName := trimPath(fn.Filename, rpt.options.TrimPath, rpt.options.SourcePath)
+		fileName := trimPath(fn.Filename, rpt.options.trimPaths(), rpt.options.sourcePaths())
 		x := StackSource{
 			FileName: fileName,
 			Inlined:  inlined,

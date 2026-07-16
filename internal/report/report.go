@@ -84,6 +84,18 @@ type Options struct {
 	IntelSyntax bool // Whether or not to print assembly in Intel syntax.
 }
 
+// sourcePaths returns the list of directories where source files should be
+// searched, from the SourcePath option.
+func (o *Options) sourcePaths() []string {
+	return filepath.SplitList(o.SourcePath)
+}
+
+// trimPaths returns the list of path prefixes to trim from source file paths,
+// from the TrimPath option.
+func (o *Options) trimPaths() []string {
+	return filepath.SplitList(o.TrimPath)
+}
+
 // Generate generates a report as directed by the Report.
 func Generate(w io.Writer, rpt *Report, obj plugin.ObjTool) error {
 	o := rpt.options
@@ -241,7 +253,7 @@ func (rpt *Report) newGraph(nodes graph.NodeSet) *graph.Graph {
 	// Clean up file paths using heuristics.
 	prof := rpt.prof
 	for _, f := range prof.Function {
-		f.Filename = trimPath(f.Filename, o.TrimPath, o.SourcePath)
+		f.Filename = trimPath(f.Filename, o.trimPaths(), o.sourcePaths())
 	}
 	// Removes all numeric tags except for the bytes tag prior
 	// to making graph.
