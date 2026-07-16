@@ -1049,8 +1049,47 @@ func openSourceFile(path, searchPath, trim string) (*os.File, error) {
 	if f, err := openVendoredSourceFile(path, sourceDirs); err == nil {
 		return f, nil
 	}
+	// As a last resort, fall back to matching progressively shorter suffixes
+	// of the path against the search path directories, since the leading
+	// components of the path recorded in the profile frequently do not exist
+	// locally. This is the most speculative lookup, so it runs after all the
+	// precise fallbacks above.
+	if f, err := openSourceFileBySuffix(path, sourceDirs); err == nil {
+		return f, nil
+	}
 
 	return nil, fmt.Errorf("could not find file %s on path %s", path, searchPath)
+}
+
+// openSourceFileBySuffix tries to open a file whose path suffix matches path
+// under one of the sourceDirs directories, stripping one leading path
+// component of path at a time. For example, Go binaries built with -trimpath
+// record main module files as module/file (e.g. github.com/foo/bar/main.go),
+// while the local checkout directory need not be named after the module; and
+// profiles generated on other machines record build directories that do not
+// match the local source tree layout. Absolute paths are made relative first
+// by removing the volume name and root separator. Longer suffixes are tried
+// before shorter ones in every search directory, so the most specific match
+// wins regardless of the search directory order.
+func openSourceFileBySuffix(path string, sourceDirs []string) (*os.File, error) {
+	sPath := filepath.ToSlash(path)
+	sPath = strings.TrimPrefix(sPath, filepath.ToSlash(filepath.VolumeName(path)))
+	sPath = strings.TrimPrefix(sPath, "/")
+
+	for {
+		for _, dir := range sourceDirs {
+			filename := filepath.Join(dir, filepath.FromSlash(sPath))
+			if f, err := tryOpenFile(filename); err == nil {
+				return f, nil
+			}
+		}
+		slash := strings.IndexByte(sPath, '/')
+		if slash < 0 {
+			break
+		}
+		sPath = sPath[slash+1:]
+	}
+	return nil, fmt.Errorf("could not find file with a suffix of %s on path %s", path, strings.Join(sourceDirs, string(filepath.ListSeparator)))
 }
 
 // openVendoredSourceFile tries to open a Go module source file under a vendor

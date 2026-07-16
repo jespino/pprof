@@ -625,6 +625,120 @@ func TestOpenSourceFileVendorFallback(t *testing.T) {
 	}
 }
 
+func TestOpenSourceFileBySuffix(t *testing.T) {
+	tempdir := t.TempDir()
+	for _, f := range []string{
+		"main.go",
+		"app/vmselect/main.go",
+		"other/x/foo/bar.go",
+		"foo/bar.go",
+	} {
+		path := filepath.Join(tempdir, filepath.FromSlash(f))
+		if err := os.MkdirAll(filepath.Dir(path), 0755); err != nil {
+			t.Fatalf("failed to create dir for %q: %v", path, err)
+		}
+		if err := os.WriteFile(path, nil, 0644); err != nil {
+			t.Fatalf("failed to create file %q: %v", path, err)
+		}
+	}
+	for _, tc := range []struct {
+		desc       string
+		searchPath string // Elements relative to tempdir; "." is tempdir itself.
+		path       string
+		wantPath   string // Relative to tempdir. If empty, error is wanted.
+	}{
+		{
+			desc:       "relative main module path from a -trimpath build",
+			searchPath: ".",
+			path:       "github.com/foo/bar/app/vmselect/main.go",
+			wantPath:   "app/vmselect/main.go",
+		},
+		{
+			desc:       "file in the module root",
+			searchPath: ".",
+			path:       "github.com/foo/bar/main.go",
+			wantPath:   "main.go",
+		},
+		{
+			desc:       "absolute path from a foreign build directory",
+			searchPath: ".",
+			path:       "/remote/build/dir/app/vmselect/main.go",
+			wantPath:   "app/vmselect/main.go",
+		},
+		{
+			desc:       "longest suffix wins over search directory order",
+			searchPath: ".:other",
+			path:       "github.com/a/x/foo/bar.go",
+			wantPath:   "other/x/foo/bar.go",
+		},
+		{
+			desc:       "not found",
+			searchPath: ".",
+			path:       "github.com/foo/bar/app/vmselect/missing.go",
+		},
+	} {
+		t.Run(tc.desc, func(t *testing.T) {
+			var sourceDirs []string
+			for _, d := range strings.Split(tc.searchPath, ":") {
+				sourceDirs = append(sourceDirs, filepath.Join(tempdir, filepath.FromSlash(d)))
+			}
+			path := filepath.FromSlash(tc.path)
+			f, err := openSourceFileBySuffix(path, sourceDirs)
+			if tc.wantPath == "" {
+				if err == nil {
+					gotPath := f.Name()
+					f.Close()
+					t.Fatalf("openSourceFileBySuffix(%q, %q) = %q, want error", path, sourceDirs, gotPath)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("openSourceFileBySuffix(%q, %q) = err %v, want path %q", path, sourceDirs, err, tc.wantPath)
+			}
+			defer f.Close()
+			if want := filepath.Join(tempdir, filepath.FromSlash(tc.wantPath)); f.Name() != want {
+				t.Errorf("openSourceFileBySuffix(%q, %q) = %q, want %q", path, sourceDirs, f.Name(), want)
+			}
+		})
+	}
+}
+
+func TestOpenSourceFileSuffixFallback(t *testing.T) {
+	tempdir := t.TempDir()
+	path := filepath.Join(tempdir, filepath.FromSlash("app/vmselect/main.go"))
+	if err := os.MkdirAll(filepath.Dir(path), 0755); err != nil {
+		t.Fatalf("failed to create dir for %q: %v", path, err)
+	}
+	if err := os.WriteFile(path, nil, 0644); err != nil {
+		t.Fatalf("failed to create file %q: %v", path, err)
+	}
+
+	for _, tc := range []struct {
+		desc string
+		path string
+	}{
+		{
+			desc: "relative main module path from a -trimpath build",
+			path: "github.com/foo/bar/app/vmselect/main.go",
+		},
+		{
+			desc: "absolute path from a foreign build directory",
+			path: "/remote/build/dir/app/vmselect/main.go",
+		},
+	} {
+		t.Run(tc.desc, func(t *testing.T) {
+			f, err := openSourceFile(filepath.FromSlash(tc.path), tempdir, "")
+			if err != nil {
+				t.Fatalf("openSourceFile(%q) = err %v, want path %q", tc.path, err, path)
+			}
+			defer f.Close()
+			if f.Name() != path {
+				t.Errorf("openSourceFile(%q) = %q, want %q", tc.path, f.Name(), path)
+			}
+		})
+	}
+}
+
 func TestIndentation(t *testing.T) {
 	for _, c := range []struct {
 		str        string
