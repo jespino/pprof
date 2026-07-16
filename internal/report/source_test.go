@@ -332,6 +332,172 @@ func TestOpenSourceFileGorootFallback(t *testing.T) {
 	}
 }
 
+func TestOpenGomodcacheSourceFile(t *testing.T) {
+	cacheDir := filepath.Join(t.TempDir(), "go", "pkg", "mod")
+	for _, f := range []string{
+		"github.com/!foo!bar/baz@v1.2.3/qux.go",
+		"github.com/!foo!bar/baz@v1.2.3/internal/Quux.go",
+		"example.org/mod@v0.1.0/a/b.go",
+	} {
+		path := filepath.Join(cacheDir, filepath.FromSlash(f))
+		if err := os.MkdirAll(filepath.Dir(path), 0755); err != nil {
+			t.Fatalf("failed to create dir for %q: %v", path, err)
+		}
+		if err := os.WriteFile(path, nil, 0644); err != nil {
+			t.Fatalf("failed to create file %q: %v", path, err)
+		}
+	}
+	for _, tc := range []struct {
+		desc     string
+		path     string
+		noCache  bool
+		wantPath string // Relative to cacheDir. If empty, error is wanted.
+	}{
+		{
+			desc:     "relative path from a -trimpath build with uppercase module name",
+			path:     "github.com/FooBar/baz@v1.2.3/qux.go",
+			wantPath: "github.com/!foo!bar/baz@v1.2.3/qux.go",
+		},
+		{
+			desc:     "relative path from a -trimpath build with lowercase module name",
+			path:     "example.org/mod@v0.1.0/a/b.go",
+			wantPath: "example.org/mod@v0.1.0/a/b.go",
+		},
+		{
+			desc:     "uppercase in the file part is not escaped",
+			path:     "github.com/FooBar/baz@v1.2.3/internal/Quux.go",
+			wantPath: "github.com/!foo!bar/baz@v1.2.3/internal/Quux.go",
+		},
+		{
+			desc:     "absolute path under a foreign module cache",
+			path:     "/home/user/go/pkg/mod/github.com/!foo!bar/baz@v1.2.3/qux.go",
+			wantPath: "github.com/!foo!bar/baz@v1.2.3/qux.go",
+		},
+		{
+			desc:     "absolute path with multiple pkg/mod components",
+			path:     "/srv/pkg/mod/build/go/pkg/mod/example.org/mod@v0.1.0/a/b.go",
+			wantPath: "example.org/mod@v0.1.0/a/b.go",
+		},
+		{
+			desc: "relative path without a module version",
+			path: "github.com/FooBar/baz/qux.go",
+		},
+		{
+			desc: "absolute path without a pkg/mod component",
+			path: "/home/user/go/github.com/!foo!bar/baz@v1.2.3/qux.go",
+		},
+		{
+			desc: "module missing from the cache",
+			path: "github.com/FooBar/missing@v1.2.3/qux.go",
+		},
+		{
+			desc:    "unknown module cache location",
+			path:    "github.com/FooBar/baz@v1.2.3/qux.go",
+			noCache: true,
+		},
+	} {
+		t.Run(tc.desc, func(t *testing.T) {
+			cache := cacheDir
+			if tc.noCache {
+				cache = ""
+			}
+			path := filepath.FromSlash(tc.path)
+			f, err := openGomodcacheSourceFile(path, cache)
+			if tc.wantPath == "" {
+				if err == nil {
+					gotPath := f.Name()
+					f.Close()
+					t.Fatalf("openGomodcacheSourceFile(%q) = %q, want error", path, gotPath)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("openGomodcacheSourceFile(%q) = err %v, want path %q", path, err, tc.wantPath)
+			}
+			defer f.Close()
+			if want := filepath.Join(cache, filepath.FromSlash(tc.wantPath)); f.Name() != want {
+				t.Errorf("openGomodcacheSourceFile(%q) = %q, want %q", path, f.Name(), want)
+			}
+		})
+	}
+}
+
+func TestSplitModuleVersion(t *testing.T) {
+	for _, tc := range []struct {
+		path   string
+		modVer string
+		file   string
+		ok     bool
+	}{
+		{path: "github.com/foo/bar@v1.2.3/qux.go", modVer: "github.com/foo/bar@v1.2.3", file: "qux.go", ok: true},
+		{path: "github.com/foo/bar@v1.2.3", modVer: "github.com/foo/bar@v1.2.3", ok: true},
+		{path: "github.com/foo/bar/qux.go", ok: false},
+	} {
+		modVer, file, ok := splitModuleVersion(tc.path)
+		if modVer != tc.modVer || file != tc.file || ok != tc.ok {
+			t.Errorf("splitModuleVersion(%q) = %q, %q, %v, want %q, %q, %v", tc.path, modVer, file, ok, tc.modVer, tc.file, tc.ok)
+		}
+	}
+}
+
+func TestEscapeModulePath(t *testing.T) {
+	for _, tc := range []struct {
+		path string
+		want string
+		ok   bool
+	}{
+		{path: "example.org/mod@v0.1.0/a/b.go", want: "example.org/mod@v0.1.0/a/b.go", ok: true},
+		{path: "github.com/FooBar/Baz@v1.2.3/qux.go", want: "github.com/!foo!bar/!baz@v1.2.3/qux.go", ok: true},
+		{path: "example.org/mod@v1.0.0-RC1/x/Y.go", want: "example.org/mod@v1.0.0-!r!c1/x/Y.go", ok: true},
+		{path: "github.com/FooBar/baz@v1.2.3", want: "github.com/!foo!bar/baz@v1.2.3", ok: true},
+		{path: "github.com/FooBar/baz/qux.go", ok: false},
+	} {
+		got, ok := escapeModulePath(tc.path)
+		if ok != tc.ok || got != tc.want {
+			t.Errorf("escapeModulePath(%q) = %q, %v, want %q, %v", tc.path, got, ok, tc.want, tc.ok)
+		}
+	}
+}
+
+func TestOpenSourceFileGomodcacheFallback(t *testing.T) {
+	cacheDir := filepath.Join(t.TempDir(), "go", "pkg", "mod")
+	path := filepath.Join(cacheDir, filepath.FromSlash("github.com/!foo!bar/baz@v1.2.3/qux.go"))
+	if err := os.MkdirAll(filepath.Dir(path), 0755); err != nil {
+		t.Fatalf("failed to create dir for %q: %v", path, err)
+	}
+	if err := os.WriteFile(path, nil, 0644); err != nil {
+		t.Fatalf("failed to create file %q: %v", path, err)
+	}
+	savedGomodCache := gomodCache
+	gomodCache = cacheDir
+	defer func() { gomodCache = savedGomodCache }()
+
+	for _, tc := range []struct {
+		desc string
+		path string
+	}{
+		{
+			desc: "relative path from a -trimpath build",
+			path: "github.com/FooBar/baz@v1.2.3/qux.go",
+		},
+		{
+			desc: "absolute path under a foreign module cache",
+			path: "/home/user/go/pkg/mod/github.com/!foo!bar/baz@v1.2.3/qux.go",
+		},
+	} {
+		t.Run(tc.desc, func(t *testing.T) {
+			f, err := openSourceFile(filepath.FromSlash(tc.path), "", "")
+			if err != nil {
+				t.Fatalf("openSourceFile(%q) = err %v, want path %q", tc.path, err, path)
+			}
+			defer f.Close()
+			if f.Name() != path {
+				t.Errorf("openSourceFile(%q) = %q, want %q", tc.path, f.Name(), path)
+			}
+		})
+	}
+}
+
 func TestIndentation(t *testing.T) {
 	for _, c := range []struct {
 		str        string

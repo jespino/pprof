@@ -1034,8 +1034,114 @@ func openSourceFile(path, searchPath, trim string) (*os.File, error) {
 	if f, err := openGorootSourceFile(path, gorootSrc); err == nil {
 		return f, nil
 	}
+	// Fall back to looking for the file in the local Go module cache, since
+	// profiles from Go programs refer to module sources under the module
+	// cache of the machine where the program was built.
+	if f, err := openGomodcacheSourceFile(path, gomodCache); err == nil {
+		return f, nil
+	}
 
 	return nil, fmt.Errorf("could not find file %s on path %s", path, searchPath)
+}
+
+// gomodCache is the location of the Go module cache, if known. It mirrors
+// how the go command picks the module cache location, see
+// https://go.dev/ref/mod#module-cache.
+var gomodCache = func() string {
+	if v := os.Getenv("GOMODCACHE"); v != "" {
+		return v
+	}
+	if v := os.Getenv("GOPATH"); v != "" {
+		// GOPATH may list several directories; the module cache is in the
+		// first one.
+		if l := filepath.SplitList(v); len(l) > 0 && l[0] != "" {
+			return filepath.Join(l[0], "pkg", "mod")
+		}
+	}
+	if home, err := os.UserHomeDir(); err == nil && home != "" {
+		return filepath.Join(home, "go", "pkg", "mod")
+	}
+	return ""
+}()
+
+// openGomodcacheSourceFile tries to open a Go module source file under the
+// local Go module cache at gomodCache. Binaries built with -trimpath record
+// module files as module@version/file (e.g.
+// github.com/FooBar/baz@v1.2.3/qux.go), so resolve those against the module
+// cache after escaping the module path and version the way the go command
+// does when storing modules in the cache. Binaries built without -trimpath
+// record absolute paths into the module cache of the build machine (e.g.
+// /home/user/go/pkg/mod/github.com/!foo!bar/baz@v1.2.3/qux.go), which may not
+// exist locally, so resolve the path components after a "/pkg/mod/" component
+// against gomodCache; those are already escaped.
+func openGomodcacheSourceFile(path, gomodCache string) (*os.File, error) {
+	if gomodCache == "" {
+		return nil, fmt.Errorf("the Go module cache location is not known")
+	}
+	sPath := filepath.ToSlash(path)
+	if !filepath.IsAbs(path) {
+		if escaped, ok := escapeModulePath(sPath); ok {
+			if f, err := tryOpenFile(filepath.Join(gomodCache, filepath.FromSlash(escaped))); err == nil {
+				return f, nil
+			}
+		}
+	}
+	for {
+		i := strings.Index(sPath, "/pkg/mod/")
+		if i == -1 {
+			return nil, fmt.Errorf("could not find file %s under %s", path, gomodCache)
+		}
+		sPath = sPath[i+len("/pkg/mod/"):]
+		if f, err := tryOpenFile(filepath.Join(gomodCache, filepath.FromSlash(sPath))); err == nil {
+			return f, nil
+		}
+	}
+}
+
+// splitModuleVersion splits a module@version/file path recorded in a profile
+// into its module@version prefix and the file part that follows it (empty if
+// none), using '/' as the path separator. It reports false if path does not
+// look like a module path, i.e. contains no version.
+func splitModuleVersion(path string) (modVer, file string, ok bool) {
+	at := strings.IndexByte(path, '@')
+	if at < 0 {
+		return "", "", false
+	}
+	slash := strings.IndexByte(path[at:], '/')
+	if slash < 0 {
+		return path, "", true
+	}
+	return path[:at+slash], path[at+slash+1:], true
+}
+
+// escapeModulePath converts a module@version/file path recorded in a profile
+// into the escaped form the go command uses to store the module in the module
+// cache: every uppercase letter in the module path and version is replaced
+// with '!' followed by its lowercase equivalent, so that the cache works on
+// case-insensitive file systems. See https://go.dev/ref/mod#module-cache.
+// The file part after module@version is stored in the cache unescaped and is
+// kept as is. It reports false if path does not look like a module path, i.e.
+// contains no version.
+func escapeModulePath(path string) (string, bool) {
+	modVer, file, ok := splitModuleVersion(path)
+	if !ok {
+		return "", false
+	}
+	var b strings.Builder
+	for i := 0; i < len(modVer); i++ {
+		c := modVer[i]
+		if 'A' <= c && c <= 'Z' {
+			b.WriteByte('!')
+			b.WriteByte(c - 'A' + 'a')
+		} else {
+			b.WriteByte(c)
+		}
+	}
+	if file != "" {
+		b.WriteByte('/')
+		b.WriteString(file)
+	}
+	return b.String(), true
 }
 
 // tryOpenFile opens the file at filename if it exists and is not a directory,
