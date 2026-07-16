@@ -498,6 +498,133 @@ func TestOpenSourceFileGomodcacheFallback(t *testing.T) {
 	}
 }
 
+func TestOpenVendoredSourceFile(t *testing.T) {
+	tempdir := t.TempDir()
+	for _, f := range []string{
+		"vendor/github.com/foo/bar/qux.go",
+		"vendor/github.com/FooBar/baz/quux.go",
+		"sub/dir/placeholder.go",
+	} {
+		path := filepath.Join(tempdir, filepath.FromSlash(f))
+		if err := os.MkdirAll(filepath.Dir(path), 0755); err != nil {
+			t.Fatalf("failed to create dir for %q: %v", path, err)
+		}
+		if err := os.WriteFile(path, nil, 0644); err != nil {
+			t.Fatalf("failed to create file %q: %v", path, err)
+		}
+	}
+	for _, tc := range []struct {
+		desc       string
+		searchPath string // Elements relative to tempdir; "." is tempdir itself.
+		path       string
+		wantPath   string // Relative to tempdir. If empty, error is wanted.
+	}{
+		{
+			desc:       "module path with version",
+			searchPath: ".",
+			path:       "github.com/foo/bar@v1.2.3/qux.go",
+			wantPath:   "vendor/github.com/foo/bar/qux.go",
+		},
+		{
+			desc:       "module path without version",
+			searchPath: ".",
+			path:       "github.com/foo/bar/qux.go",
+			wantPath:   "vendor/github.com/foo/bar/qux.go",
+		},
+		{
+			desc:       "module path with uppercase letters is not escaped",
+			searchPath: ".",
+			path:       "github.com/FooBar/baz@v1.2.3/quux.go",
+			wantPath:   "vendor/github.com/FooBar/baz/quux.go",
+		},
+		{
+			desc:       "vendor directory in a parent of the search path",
+			searchPath: "sub/dir",
+			path:       "github.com/foo/bar@v1.2.3/qux.go",
+			wantPath:   "vendor/github.com/foo/bar/qux.go",
+		},
+		{
+			desc:       "multiple search path",
+			searchPath: "sub/dir/does-not-exist:.",
+			path:       "github.com/foo/bar@v1.2.3/qux.go",
+			wantPath:   "vendor/github.com/foo/bar/qux.go",
+		},
+		{
+			desc:       "file missing from the vendor directory",
+			searchPath: ".",
+			path:       "github.com/foo/bar@v1.2.3/missing.go",
+		},
+		{
+			desc:       "absolute path",
+			searchPath: ".",
+			path:       "$abs/github.com/foo/bar@v1.2.3/qux.go",
+		},
+	} {
+		t.Run(tc.desc, func(t *testing.T) {
+			var sourceDirs []string
+			for _, d := range strings.Split(tc.searchPath, ":") {
+				sourceDirs = append(sourceDirs, filepath.Join(tempdir, filepath.FromSlash(d)))
+			}
+			path := filepath.FromSlash(tc.path)
+			if strings.HasPrefix(tc.path, "$abs/") {
+				path = filepath.Join(tempdir, filepath.FromSlash(strings.TrimPrefix(tc.path, "$abs/")))
+			}
+			f, err := openVendoredSourceFile(path, sourceDirs)
+			if tc.wantPath == "" {
+				if err == nil {
+					gotPath := f.Name()
+					f.Close()
+					t.Fatalf("openVendoredSourceFile(%q, %q) = %q, want error", path, sourceDirs, gotPath)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("openVendoredSourceFile(%q, %q) = err %v, want path %q", path, sourceDirs, err, tc.wantPath)
+			}
+			defer f.Close()
+			if want := filepath.Join(tempdir, filepath.FromSlash(tc.wantPath)); f.Name() != want {
+				t.Errorf("openVendoredSourceFile(%q, %q) = %q, want %q", path, sourceDirs, f.Name(), want)
+			}
+		})
+	}
+}
+
+func TestStripModuleVersion(t *testing.T) {
+	for _, tc := range []struct {
+		path string
+		want string
+	}{
+		{path: "github.com/foo/bar@v1.2.3/qux.go", want: "github.com/foo/bar/qux.go"},
+		{path: "github.com/foo/bar/qux.go", want: "github.com/foo/bar/qux.go"},
+		{path: "github.com/foo/bar@v1.2.3", want: "github.com/foo/bar"},
+		{path: "gopkg.in/yaml.v2@v2.4.0/yaml.go", want: "gopkg.in/yaml.v2/yaml.go"},
+	} {
+		if got := stripModuleVersion(tc.path); got != tc.want {
+			t.Errorf("stripModuleVersion(%q) = %q, want %q", tc.path, got, tc.want)
+		}
+	}
+}
+
+func TestOpenSourceFileVendorFallback(t *testing.T) {
+	tempdir := t.TempDir()
+	path := filepath.Join(tempdir, filepath.FromSlash("vendor/github.com/foo/bar/qux.go"))
+	if err := os.MkdirAll(filepath.Dir(path), 0755); err != nil {
+		t.Fatalf("failed to create dir for %q: %v", path, err)
+	}
+	if err := os.WriteFile(path, nil, 0644); err != nil {
+		t.Fatalf("failed to create file %q: %v", path, err)
+	}
+
+	f, err := openSourceFile(filepath.FromSlash("github.com/foo/bar@v1.2.3/qux.go"), tempdir, "")
+	if err != nil {
+		t.Fatalf("openSourceFile = err %v, want path %q", err, path)
+	}
+	defer f.Close()
+	if f.Name() != path {
+		t.Errorf("openSourceFile = %q, want %q", f.Name(), path)
+	}
+}
+
 func TestIndentation(t *testing.T) {
 	for _, c := range []struct {
 		str        string

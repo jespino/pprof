@@ -1006,6 +1006,7 @@ func (reader *sourceReader) line(path string, lineno int) (string, bool) {
 // searching it using searchPath as usual).
 func openSourceFile(path, searchPath, trim string) (*os.File, error) {
 	path = trimPath(path, trim, searchPath)
+	sourceDirs := filepath.SplitList(searchPath)
 	// If file is still absolute, require file to exist.
 	if filepath.IsAbs(path) {
 		if f, err := tryOpenFile(path); err == nil {
@@ -1013,7 +1014,7 @@ func openSourceFile(path, searchPath, trim string) (*os.File, error) {
 		}
 	} else {
 		// Scan each component of the path.
-		for _, dir := range filepath.SplitList(searchPath) {
+		for _, dir := range sourceDirs {
 			// Search up for every parent of each possible path.
 			for {
 				filename := filepath.Join(dir, path)
@@ -1040,8 +1041,59 @@ func openSourceFile(path, searchPath, trim string) (*os.File, error) {
 	if f, err := openGomodcacheSourceFile(path, gomodCache); err == nil {
 		return f, nil
 	}
+	// Fall back to looking for the file in vendor directories under the
+	// search paths, since profiles from Go programs built with -trimpath
+	// refer to sources of module dependencies as module@version/file, while
+	// vendored module sources are stored under vendor/module/file without
+	// the version.
+	if f, err := openVendoredSourceFile(path, sourceDirs); err == nil {
+		return f, nil
+	}
 
 	return nil, fmt.Errorf("could not find file %s on path %s", path, searchPath)
+}
+
+// openVendoredSourceFile tries to open a Go module source file under a vendor
+// directory in one of the sourceDirs directories or their parents. The
+// @version part of the path recorded in the profile is stripped, since
+// vendored module sources are stored under the plain module path, e.g.
+// github.com/foo/bar@v1.2.3/qux.go is vendored as
+// vendor/github.com/foo/bar/qux.go.
+func openVendoredSourceFile(path string, sourceDirs []string) (*os.File, error) {
+	if filepath.IsAbs(path) {
+		return nil, fmt.Errorf("cannot look up absolute path %s in vendor directories", path)
+	}
+	vendored := filepath.FromSlash(stripModuleVersion(filepath.ToSlash(path)))
+	for _, dir := range sourceDirs {
+		// Search up for every parent of each possible path.
+		for {
+			filename := filepath.Join(dir, "vendor", vendored)
+			if f, err := tryOpenFile(filename); err == nil {
+				return f, nil
+			}
+			parent := filepath.Dir(dir)
+			if parent == dir {
+				break
+			}
+			dir = parent
+		}
+	}
+	return nil, fmt.Errorf("could not find file %s in vendor directories on path %s", vendored, strings.Join(sourceDirs, string(filepath.ListSeparator)))
+}
+
+// stripModuleVersion removes the module version from a module@version/file
+// path recorded in a profile, using '/' as the path separator. It returns the
+// path unchanged if it contains no version.
+func stripModuleVersion(path string) string {
+	modVer, file, ok := splitModuleVersion(path)
+	if !ok {
+		return path
+	}
+	mod := modVer[:strings.IndexByte(modVer, '@')]
+	if file == "" {
+		return mod
+	}
+	return mod + "/" + file
 }
 
 // gomodCache is the location of the Go module cache, if known. It mirrors
